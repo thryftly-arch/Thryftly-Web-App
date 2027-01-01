@@ -168,7 +168,8 @@ const current = () => {
 // Everything is re-read at least once a minute (rows deleted elsewhere drop out then) and after any failed write.
 // maxAge > 0 skips the check if the last one is that recent.
 let fullAt = 0, newest = '';
-const SKIP = '&coll=not.in.(wishlists,customers)&not.and=(coll.eq.doc,id.eq.importedImages)'; // read one at a time / when importing
+// Read one at a time / when importing. invoices must stay out of db: push() deletes any loaded row db lacks.
+const SKIP = '&coll=not.in.(wishlists,customers,invoices)&not.and=(coll.eq.doc,id.eq.importedImages)';
 async function rowsWhere(filter) {
   const rows = [];
   for (let off = 0; ; off += 1000) {
@@ -272,6 +273,34 @@ export async function getRow(coll, id) {
 export async function putRow(coll, id, data) {
   if (!remote) { (db[coll] ||= {})[id] = data; writeFile(); return; }
   await sb('/rest/v1/thryftly', { method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify([{ coll, id, data, updated_at: new Date().toISOString() }]) });
+}
+
+// Insert-only: true if (coll, id) was free and is now this data, false if it was already taken.
+// For claiming serial numbers: unlike putRow it never overwrites, so two servers can't both win.
+export async function claimRow(coll, id, data) {
+  if (!remote) {
+    const t = (db[coll] ||= {});
+    if (Object.hasOwn(t, id)) return false;
+    t[id] = data; writeFile(); return true;
+  }
+  try {
+    await sb('/rest/v1/thryftly', { method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'return=minimal' }, body: JSON.stringify([{ coll, id, data, updated_at: new Date().toISOString() }]) });
+    return true;
+  } catch (e) {
+    if (/^Supabase 409\b/.test(e.message)) return false; // primary key (coll, id) already there
+    throw e;
+  }
+}
+// Rows of one outside-db collection whose id starts with idPrefix and whose data matches eq (string values).
+export async function listRows(coll, { idPrefix = '', eq = {} } = {}) {
+  if (!remote) return Object.entries(db[coll] || {}).filter(([id, d]) => id.startsWith(idPrefix) && Object.entries(eq).every(([k, v]) => String(d?.[k]) === String(v))).map(([id, data]) => ({ id, data }));
+  const filter = (idPrefix ? `&id=like.${encodeURIComponent(idPrefix.replace(/[*%_\\]/g, ''))}*` : '') + Object.entries(eq).map(([k, v]) => `&data->>${encodeURIComponent(k)}=eq.${encodeURIComponent(v)}`).join('');
+  const rows = [];
+  for (let off = 0; ; off += 1000) {
+    const page = await (await sb(`/rest/v1/thryftly?select=id,data&coll=eq.${coll}&order=id&limit=1000&offset=${off}${filter}`)).json();
+    rows.push(...page);
+    if (page.length < 1000) return rows;
+  }
 }
 
 /* ---------- customer sign-in (Supabase Auth) ---------- */

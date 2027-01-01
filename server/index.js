@@ -12,6 +12,7 @@ import * as S from './store.js';
 import * as I from './integrations.js';
 import * as M from './mail.js';
 import { applyQikinkStatus, isShipped, isDelivered } from './orderstate.js';
+import { normState } from './states.js';
 
 const { db, save, id, UPLOAD_DIR, DATA_DIR } = S;
 
@@ -275,7 +276,7 @@ app.post('/api/track', rateLimit({ windowMs: 15 * 60e3, limit: 20 }), wrap(async
 // Needs the order number AND its email, like Shopify's order status page.
 function orderForCustomer(o) {
   return {
-    number: o.number, placed: o.createdAt, paidAt: o.paidAt || '', deliveredAt: o.deliveredAt || '', amount: o.amount, currency: o.currency,
+    number: o.number, invoiceNo: o.invoiceNo || '', gstRate: o.gstRate, paymentId: o.paymentId || '', placed: o.createdAt, paidAt: o.paidAt || '', deliveredAt: o.deliveredAt || '', amount: o.amount, currency: o.currency,
     subtotal: o.subtotal, shipping: o.shipping, discount: o.discount || null, refund: o.refund ? { amount: o.refund.amount, at: o.refund.at } : null,
     status: customerStatus(o), paid: !!o.paidAt,
     items: o.items.map(i => ({ slug: i.slug, name: i.name, size: i.size, color: i.color, qty: i.qty, price: i.price, image: itemImage(i) })),
@@ -310,7 +311,7 @@ app.get('/api/pincode/:pin', rateLimit({ windowMs: 60e3, limit: 30 }), wrap(asyn
       const r = await fetch(`https://api.postalpincode.in/pincode/${pin}`, { signal: AbortSignal.timeout(4000) });
       const [j] = await r.json();
       const po = j?.Status === 'Success' && j.PostOffice?.[0];
-      hit = po ? { city: po.District, state: po.State, found: true } : { found: false, invalid: j?.Status === 'Error' };
+      hit = po ? { city: po.District, state: normState(po.State) || po.State, found: true } : { found: false, invalid: j?.Status === 'Error' };
     } catch { hit = null; }
     if (!hit) return res.json({ pin, found: false });
     if (pins.size > 5000) pins.clear();
@@ -516,6 +517,9 @@ function readCustomer(b = {}) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.email)) throw new Error('Enter a valid email');
   if (!/^[6-9]\d{9}$/.test(c.phone.replace(/\D/g, '').slice(-10))) throw new Error('Enter a valid 10-digit mobile number');
   if (!/^\d{6}$/.test(c.zip)) throw new Error('Enter a valid 6-digit PIN code');
+  // One spelling per state: the invoice compares it with the shop's state to choose CGST + SGST or IGST.
+  c.state = normState(c.state);
+  if (!c.state) throw new Error('Choose your state from the list');
   c.phone = c.phone.replace(/\D/g, '').slice(-10);
   return c;
 }
@@ -558,11 +562,47 @@ async function markPaid(order, paymentId) {
   }
   const d = order.discount && db.discounts.find(d => d.code === order.discount.code);
   if (d) d.used = (d.used || 0) + 1;
+  // The invoice keeps the GST rate of the day it was paid, whatever the setting says later.
+  order.gstRate = +db.settings.gstRate || 0;
   save();
+  await numberInvoice(order);
   await fulfill(order);
   order.mailed = { ...order.mailed, confirmed: true };
   await Promise.all([mailOrder(order.customer.email, M.orderConfirmed, order), mailOrder(M.ownerEmail(), M.newOrderAlert, order)]);
   save();
+}
+
+/* ---------------- GST invoice numbers: TH/26-27/0001, consecutive per financial year ---------------- */
+// Given only once an order is paid, restarting each 1 April (India time). order.number stays as it is:
+// Razorpay, Qikink, tracking and emails use it. Each number is a row claimed insert-only in the store
+// (coll "invoices", id "26-27-0001"), so two servers paying two orders at once can't both take one.
+export function financialYear(when) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: 'numeric' }).formatToParts(new Date(when)).map(x => [x.type, x.value]));
+  const start = +p.month >= 4 ? +p.year : +p.year - 1, yy = n => String(n % 100).padStart(2, '0');
+  return `${yy(start)}-${yy(start + 1)}`;
+}
+const serial = rowId => +rowId.split('-')[2] || 0;
+const invoiceLabel = rowId => { const [a, b, n] = rowId.split('-'); return `TH/${a}-${b}/${n}`; };
+async function claimInvoiceNo(order) {
+  const lowest = rows => rows.map(r => r.id).sort((a, b) => a.slice(0, 5).localeCompare(b.slice(0, 5)) || serial(a) - serial(b))[0];
+  const byOrder = () => S.listRows('invoices', { eq: { orderId: order.id } });
+  // Claimed before, but the save after it failed: keep that number.
+  const had = await byOrder();
+  if (had.length) return invoiceLabel(lowest(had));
+  const fy = financialYear(order.paidAt);
+  let n = Math.max(0, ...(await S.listRows('invoices', { idPrefix: fy + '-' })).map(r => serial(r.id)));
+  for (let tries = 0; tries < 25; tries++) {
+    const rowId = `${fy}-${String(++n).padStart(4, '0')}`;
+    if (!(await S.claimRow('invoices', rowId, { orderId: order.id, number: order.number, at: new Date().toISOString() }))) continue; // taken a moment ago: next
+    // The same order being confirmed on another server at the same moment: both settle on the lowest.
+    return invoiceLabel(lowest(await byOrder()) || rowId);
+  }
+  throw new Error('no free invoice number after 25 tries');
+}
+// Never stops a payment going through: on failure the hourly job fills the number in.
+async function numberInvoice(order) {
+  if (order.invoiceNo || !order.paidAt || !('gstRate' in order)) return true;
+  try { order.invoiceNo = await claimInvoiceNo(order); save(); return true; } catch (e) { console.error('invoice number for', order.number, e.message); return false; }
 }
 
 async function fulfill(order) {
@@ -644,6 +684,11 @@ export async function hourly() {
     const synced = await syncQikink().catch(e => (console.error('qikink sync', e.message), 0));
     const bridged = bridgeOn() ? await bridgeSync({ max: 10, until: Date.now() + 15000 }).catch(e => (console.error('bridge', e.message), null)) : null;
     const restocked = await notifyRestock().catch(e => (console.error('restock', e.message), 0));
+    // Paid orders still waiting for an invoice number, oldest payment first. Orders paid before numbering
+    // began have no GST-rate snapshot and keep their order code as the invoice number.
+    const unnumbered = db.orders.filter(o => o.paidAt && !o.invoiceNo && 'gstRate' in o).sort((a, b) => a.paidAt.localeCompare(b.paidAt));
+    for (const o of unnumbered) if (!(await numberInvoice(o))) break; // keep them in order: retry next hour
+    const invoiced = unnumbered.filter(o => o.invoiceNo).length;
     // A checkout that was started but never paid, 1–72 hours ago: one reminder, only for the latest
     // attempt by that email, and not if they've ordered since. At most 20 an hour (Gmail's limits).
     const now = Date.now(), at = o => Date.parse(o.createdAt);
@@ -657,7 +702,7 @@ export async function hourly() {
       if (await M.send(o.customer.email, M.cartReminder({ ...o, items: o.items.map(i => ({ ...i, image: itemImage(i) })) }, sym(), absImg, url, db.settings.reminderCode))) reminded++;
     }
     await save();
-    return { synced, bridged, reminded, restocked };
+    return { synced, bridged, reminded, restocked, invoiced };
   } finally { release(); }
 }
 

@@ -4,13 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { normState } from './states.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'thryftly-features-'));
 const port = 4000 + Math.floor(Math.random() * 500);
 const start = () => {
   const srv = spawn(process.execPath, [path.resolve('server/index.js'), `--port=${port}`], {
     cwd: tmp, stdio: ['ignore', 'pipe', 'inherit'],
-    env: { ...process.env, NODE_ENV: 'development', DATA_DIR: tmp, ADMIN_PASSWORD: 'pw', SESSION_SECRET: 's'.repeat(64), SUPABASE_URL: '', SUPABASE_SECRET_KEY: '', SMTP_USER: '', SMTP_PASS: '', QIKINK_CLIENT_ID: '', RAZORPAY_KEY_ID: '' },
+    env: { ...process.env, NODE_ENV: 'development', DATA_DIR: tmp, ADMIN_PASSWORD: 'pw', SESSION_SECRET: 's'.repeat(64), SUPABASE_URL: '', SUPABASE_SECRET_KEY: '', SMTP_USER: '', SMTP_PASS: '', QIKINK_CLIENT_ID: '', RAZORPAY_KEY_ID: '', RAZORPAY_WEBHOOK_SECRET: 'whsec_test' },
   });
   return new Promise(r => srv.stdout.once('data', () => r(srv)));
 };
@@ -33,8 +35,14 @@ db.orders.push({
   paidAt: new Date().toISOString(), deliveredAt: new Date().toISOString(), paymentId: 'pay_1',
   customer: { name: 'Asha Rao', email: 'asha@example.com', phone: '9876543210', address1: '1 Road', address2: '', city: 'Pune', state: 'Maharashtra', zip: '411001' },
 });
+// Two unpaid checkouts, for the invoice numbers in local-file mode.
+for (const k of ['a', 'b']) db.orders.push({ ...structuredClone(db.orders[0]), id: 'inv-' + k, number: 'thinv000' + k, status: 'created', razorpayOrderId: 'order_' + k, paidAt: undefined, deliveredAt: undefined, paymentId: undefined });
 fs.writeFileSync(file, JSON.stringify(db));
 srv = await start();
+const webhook = k => {
+  const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_' + k, order_id: 'order_' + k } } } });
+  return fetch(`http://127.0.0.1:${port}/api/webhooks/razorpay`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': crypto.createHmac('sha256', 'whsec_test').update(raw).digest('hex') }, body: raw });
+};
 try {
   assert.equal((await call('GET', '/api/health'))[1].ok, true);
 
@@ -91,5 +99,29 @@ try {
   const [, ov] = await call('GET', '/api/admin/overview');
   assert.equal(ov.reviews, 1, 'honeypot review never stored'); assert.equal(ov.returns, 0); assert.equal(ov.waiting, 0);
   assert.equal((await call('GET', '/api/pincode/012345'))[0], 400, 'bad PIN refused');
+
+  // Invoice numbers on the local file: given on payment, one per order, kept across a restart.
+  for (const k of ['a', 'b', 'a']) assert.equal((await webhook(k)).status, 200);
+  // India's financial year starts 1 April; this test's orders are paid now.
+  const ist = new Date(Date.now() + 5.5 * 3600e3), y = ist.getUTCMonth() >= 3 ? ist.getUTCFullYear() : ist.getUTCFullYear() - 1;
+  const fy = `${String(y % 100).padStart(2, '0')}-${String((y + 1) % 100).padStart(2, '0')}`;
+  let saved2 = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(['inv-a', 'inv-b'].map(i => saved2.orders.find(o => o.id === i).invoiceNo), [`TH/${fy}/0001`, `TH/${fy}/0002`]);
+  assert.deepEqual(Object.keys(saved2.invoices), [`${fy}-0001`, `${fy}-0002`]);
+  assert.equal(saved2.orders.find(o => o.id === 'o1').invoiceNo, undefined, 'older paid order untouched');
+  [, t] = await call('POST', '/api/track', { number: 'thinv000a', email: 'asha@example.com' });
+  assert.equal(t.invoiceNo, `TH/${fy}/0001`);
 } finally { srv.kill(); }
+await new Promise(r => setTimeout(r, 200));
+srv = await start();
+try {
+  assert.equal((await webhook('b')).status, 200);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).invoices).length, 2, 'no new number after a restart');
+} finally { srv.kill(); }
+
+// States: one spelling each, so the invoice can tell CGST + SGST from IGST.
+assert.equal(normState('GJ'), 'Gujarat'); assert.equal(normState(' gujrat '), 'Gujarat'); assert.equal(normState('Gujarat'), 'Gujarat');
+assert.equal(normState('Orissa'), 'Odisha'); assert.equal(normState('Jammu & Kashmir'), 'Jammu and Kashmir'); assert.equal(normState('NCT of Delhi'), 'Delhi');
+assert.equal(normState('Daman & Diu'), 'Dadra and Nagar Haveli and Daman and Diu');
+assert.equal(normState('Atlantis'), ''); assert.equal(normState(''), '');
 console.log('reviews, restock, exchanges and settings checks ok');

@@ -31,6 +31,8 @@ What a customer gets, besides browsing, cart and checkout:
 
 **GST on invoices.** Prices include GST. With a rate set, each invoice line shows the taxable value and the tax inside it: CGST + SGST when the customer is in the same state as the address under Contact details, IGST otherwise. Rates for clothing depend on the price per piece; check the right setting with your accountant before turning it on.
 
+**Invoice numbers.** Every order paid from now on gets its own GST invoice number, `TH/26-27/0001`, `TH/26-27/0002`… in the order payments arrive. Numbering restarts at 0001 on 1 April (India time). The order code (`thm…`) stays the same everywhere else: Razorpay, Qikink, tracking and emails. Orders paid before this change keep their order code as their invoice number, so invoices already filed don't change. Each invoice keeps the GST rate in force on the day it was paid. If the number can't be given at payment time (the database is briefly down), the payment still goes through and the hourly job adds the number. Admin → Orders → Export CSV has the invoice number, date, taxable value, CGST, SGST and IGST for your monthly returns. The checkout asks for the state from a list, so the invoice can always tell CGST + SGST from IGST.
+
 ## Before going live
 
 - [ ] Admin → Site content: currency `INR` / `₹`, shipping fee, delivery days, exchange window, contact details (email, WhatsApp, address), invoice details.

@@ -221,8 +221,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .co-form { display: flex; flex-direction: column; gap: 14px; background: #141416; border: 2px solid var(--yel); padding: 28px; align-self: start; }
 .co-form h2 { font: 800 13px var(--mono); letter-spacing: .16em; color: var(--yel); margin-bottom: 4px; }
 .co-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.co-form input { width: 100%; padding: 14px; background: var(--ink); color: #fff; border: 1px solid rgba(255,255,255,.25); font: 500 14px var(--mono); outline: none; }
-.co-form input:focus { border-color: var(--yel); }
+.co-form input, .co-form select { width: 100%; padding: 14px; background: var(--ink); color: #fff; border: 1px solid rgba(255,255,255,.25); font: 500 14px var(--mono); outline: none; border-radius: 0; }
+.co-form input:focus, .co-form select:focus { border-color: var(--yel); }
+.co-form select:invalid { color: rgba(255,255,255,.55); }
 .co-sum { display: grid; grid-template-columns: 1fr auto; gap: 8px; font: 600 13px var(--mono); padding-top: 14px; border-top: 1px solid rgba(255,255,255,.12); }
 .co-sum .tot { font-size: 20px; color: var(--yel); font-weight: 800; }
 .co-form .btn-red { text-align: center; width: 100%; }

@@ -1,5 +1,5 @@
 import { $, $$, esc, cssUrl } from './shop.js';
-import { invoiceHtml } from './invoice.js';
+import { invoiceHtml, invoiceCsv } from './invoice.js';
 import invoiceCss from './invoice.css?inline';
 
 /* ---------- plumbing ---------- */
@@ -481,7 +481,7 @@ async function viewOrders() {
       <div class="adm-order-body">
         <div>${o.items.map(i => `${i.qty} × ${esc(i.name)} (${esc([i.color, i.size].filter(Boolean).join(' / '))}) — ${esc(symbol)}${i.price} <small>${i.sku ? 'SKU ' + esc(i.sku) : '<span class="red">NO SKU</span>'}</small>`).join('<br>')}
           <br>Shipping: ${esc(symbol)}${o.shipping}${o.oversold ? '<br><span class="red">OVERSOLD — refund one buyer in Razorpay</span>' : ''}
-          ${o.paymentId ? `<br>Payment: ${esc(o.paymentId)}` : ''}${o.qikink?.order_id ? `<br>Qikink order: ${esc(o.qikink.order_id)}` : ''}
+          ${o.paymentId ? `<br>Payment: ${esc(o.paymentId)}` : ''}${o.invoiceNo ? `<br>Invoice: ${esc(o.invoiceNo)}` : ''}${o.qikink?.order_id ? `<br>Qikink order: ${esc(o.qikink.order_id)}` : ''}
           ${o.tracking ? `<br>Tracking: <a class="adm-link" href="${esc(o.tracking.url)}" target="_blank" rel="noopener">${esc(o.tracking.courier || 'courier')} ${esc(o.tracking.awb)}</a>` : ''}${o.fulfillmentError ? `<br><span class="red">${esc(o.fulfillmentError)}</span>` : ''}
           ${o.discount ? `<br>Discount: ${esc(o.discount.code)} (−${esc(symbol)}${o.discount.amount})` : ''}${o.refund ? `<br>Refunded ${esc(symbol)}${o.refund.amount} on ${new Date(o.refund.at).toLocaleDateString()}` : ''}
           ${o.status === 'fulfillment_failed' ? '<br><br><button class="btn-red retry">RETRY SEND TO QIKINK</button>' : ''}
@@ -502,11 +502,11 @@ async function viewOrders() {
     list.append(el);
   }
   filter();
-  $('.export', main()).addEventListener('click', () => csv('thryftly-orders.csv', [
-    ['order', 'date', 'status', 'name', 'email', 'phone', 'address', 'city', 'state', 'pin', 'items', 'subtotal', 'discount code', 'discount', 'shipping', 'total', 'payment id', 'qikink order', 'tracking'],
+  $('.export', main()).addEventListener('click', async () => { const settings = await req('GET', '/settings'); csv('thryftly-orders.csv', [
+    ['order', 'date', 'status', 'name', 'email', 'phone', 'address', 'city', 'state', 'pin', 'items', 'subtotal', 'discount code', 'discount', 'shipping', 'total', 'payment id', 'qikink order', 'tracking', 'invoice no', 'invoice date', 'gst rate %', 'taxable value', 'cgst', 'sgst', 'igst'],
     ...orders.map(o => [o.number, o.createdAt, o.qikinkStatus || o.status, o.customer.name, o.customer.email, o.customer.phone, [o.customer.address1, o.customer.address2].filter(Boolean).join(', '), o.customer.city, o.customer.state, o.customer.zip,
-      o.items.map(i => `${i.qty}x ${i.name} (${[i.color, i.size].filter(Boolean).join('/')})`).join('; '), o.subtotal, o.discount?.code || '', o.discount?.amount || 0, o.shipping, o.amount, o.paymentId || '', o.qikink?.order_id || '', o.tracking?.url || '']),
-  ]));
+      o.items.map(i => `${i.qty}x ${i.name} (${[i.color, i.size].filter(Boolean).join('/')})`).join('; '), o.subtotal, o.discount?.code || '', o.discount?.amount || 0, o.shipping, o.amount, o.paymentId || '', o.qikink?.order_id || '', o.tracking?.url || '', ...invoiceCsv(o, settings)]),
+  ]); });
   $('.sync', main()).addEventListener('click', async () => {
     try { const r = await req('POST', '/orders/sync'); toast(`SYNCED ${r.synced} ORDERS`); viewOrders(); } catch (e) { toast(e.message, true); }
   });
@@ -668,12 +668,11 @@ async function viewSubs() {
 }
 
 /* ---------- invoice (same layout the customer gets) ---------- */
-let settingsCache = null;
 async function printInvoice(o) {
-  settingsCache ||= await req('GET', '/settings');
-  const w = window.open('', '_blank');
+  const w = window.open('', '_blank'); // before any await, or the pop-up blocker stops it
+  const settings = await req('GET', '/settings'); // fresh: GSTIN and rate may have just changed
   if (!w) return toast('Allow pop-ups to print invoices', true);
-  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Invoice ${esc(o.number)}</title><style>${invoiceCss}</style></head><body><div class="inv-bar"><button class="inv-print" onclick="print()">PRINT / SAVE AS PDF</button></div><main class="inv">${invoiceHtml({ ...o, placed: o.createdAt }, settingsCache)}</main></body></html>`);
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Invoice ${esc(o.invoiceNo || o.number)}</title><style>${invoiceCss}</style></head><body><div class="inv-bar"><button class="inv-print" onclick="print()">PRINT / SAVE AS PDF</button></div><main class="inv">${invoiceHtml({ ...o, placed: o.createdAt }, settings)}</main></body></html>`);
   w.document.close();
 }
 

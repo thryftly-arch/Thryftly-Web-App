@@ -5,6 +5,18 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 
 const rows = new Map(), files = new Map(), log = [];
+// Knobs for the invoice-number checks: another server takes the next number first / the store is down.
+const trick = { steal: 0, failClaims: 0 };
+// The PostgREST filters the app uses: coll=eq./not.in., id=like.prefix*, data->>key=eq.
+const matches = (r, q) => {
+  for (const [k, v] of q) {
+    if (k === 'coll' && v.startsWith('eq.') && r.coll !== v.slice(3)) return false;
+    if (k === 'coll' && v.startsWith('not.in.(') && v.slice(8, -1).split(',').includes(r.coll)) return false;
+    if (k === 'id' && v.startsWith('like.') && !r.id.startsWith(v.slice(5).replace(/\*$/, ''))) return false;
+    if (k.startsWith('data->>') && v.startsWith('eq.') && String(r.data?.[k.slice(7)]) !== v.slice(3)) return false;
+  }
+  return true;
+};
 const mock = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x'), chunks = [];
   req.on('data', c => chunks.push(c));
@@ -31,12 +43,22 @@ const mock = http.createServer((req, res) => {
     const send = (code, v) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v ?? {})); };
     if (u.pathname === '/rest/v1/thryftly') {
       if (req.method === 'GET') {
-        const all = [...rows.values()].sort((a, b) => (a.coll + a.id).localeCompare(b.coll + b.id));
+        const all = [...rows.values()].filter(r => matches(r, u.searchParams)).sort((a, b) => (a.coll + a.id).localeCompare(b.coll + b.id));
         const off = +u.searchParams.get('offset'), lim = +u.searchParams.get('limit');
         return send(200, all.slice(off, off + lim).map(({ coll, id, data }) => ({ coll, id, data })));
       }
-      if (req.method === 'POST') { for (const r of JSON.parse(body)) rows.set(r.coll + '/' + r.id, r); return send(201); }
+      if (req.method === 'POST') {
+        const list = JSON.parse(body), upsert = /merge-duplicates/.test(req.headers.prefer || '');
+        if (!upsert) { // insert-only, like Postgres: a taken primary key fails the whole insert
+          if (list.some(r => r.coll === 'invoices') && trick.failClaims > 0 && trick.failClaims--) return send(503, { message: 'mock: store down' });
+          for (const r of list) if (r.coll === 'invoices' && trick.steal > 0 && trick.steal--) rows.set('invoices/' + r.id, { ...r, data: { orderId: 'someone-else' } });
+          if (list.some(r => rows.has(r.coll + '/' + r.id))) return send(409, { code: '23505', message: 'duplicate key value violates unique constraint' });
+        }
+        for (const r of list) rows.set(r.coll + '/' + r.id, r);
+        return send(201);
+      }
       if (req.method === 'DELETE') {
+        log.push('DELETE ' + u.searchParams.get('coll'));
         const coll = u.searchParams.get('coll').slice(3), ids = JSON.parse('[' + u.searchParams.get('id').slice(4, -1) + ']');
         ids.forEach(i => rows.delete(coll + '/' + i));
         return send(204);
@@ -52,7 +74,7 @@ await new Promise(r => mock.listen(0, r));
 
 Object.assign(process.env, {
   SUPABASE_URL: `http://127.0.0.1:${mock.address().port}`, SUPABASE_SECRET_KEY: 'sb_secret_test',
-  LAMBDA_TASK_ROOT: '/var/task', ADMIN_PASSWORD: 'pw-for-check', SESSION_SECRET: 'x'.repeat(64),
+  LAMBDA_TASK_ROOT: '/var/task', RAZORPAY_WEBHOOK_SECRET: 'whsec_test', ADMIN_PASSWORD: 'pw-for-check', SESSION_SECRET: 'x'.repeat(64),
   QIKINK_CLIENT_ID: '', RAZORPAY_KEY_ID: '', WOO_CONSUMER_KEY: 'ck_test', WOO_CONSUMER_SECRET: 'cs_test',
   WC_URL: `http://127.0.0.1:${mock.address().port}`, WC_KEY: 'wc_k', WC_SECRET: 'wc_s',
 });
@@ -143,6 +165,102 @@ assert.deepEqual(bridged.sizes.map(z => [z.color, z.label, z.sku]), [['BLACK', '
 assert.equal(bridged.price, 1299, 'cheapest variation is the price');
 r = await call('POST', '/api/admin/qikink/bridge/sync', { headers: A });
 assert.equal(r.json.added, 0, 'a second sync adds nothing');
+
+/* ---------- GST invoices: consecutive numbers per financial year, same invoice for customer and admin ---------- */
+const crypto = await import('node:crypto');
+const { financialYear, hourly } = await import('./index.js');
+const { invoiceHtml, invoiceTotals, invoiceCsv } = await import('../src/invoice.js');
+r = await call('PUT', '/api/admin/settings', { body: { currency: 'INR', symbol: '₹', legalName: 'THRYFTLY', gstin: '24ABCDE1234F1Z5', gstRate: 5, contact: { address: '12 Test Road, Ahmedabad, Gujarat 380008', email: 'shop@example.com' } }, headers: A });
+assert.equal(r.status, 200, JSON.stringify(r.json));
+const settings = r.json;
+const person = (n, state) => ({ name: 'Test Buyer ' + n, email: `buyer${n}@example.com`, phone: '98765' + String(n).padStart(5, '0'), address1: '1 Test Street', address2: '', city: 'Testpur', state, zip: '380001' });
+const item = (price, i = 0) => ({ productId: 'none', slug: 'test-tee', name: 'TEST TEE ' + i, size: 'L', color: 'BLACK', sku: '', qty: 1, price });
+const order = (key, { items, discount = 0, shipping = 0, state = 'Gujarat', ...rest }) => {
+  const subtotal = items.reduce((t, i) => t + i.price, 0);
+  const o = { id: 'ord-' + key, number: 'thtest' + key, items, subtotal, shipping, amount: subtotal - discount + shipping, discount: discount ? { code: 'TESTCODE', amount: discount } : null,
+    currency: 'INR', customer: person(key.length, state), status: 'created', createdAt: '2026-12-31T10:00:00.000Z', razorpayOrderId: 'order_' + key, ...rest };
+  rows.set('orders/' + o.id, { coll: 'orders', id: o.id, data: o });
+  return o;
+};
+const stored = idOf => rows.get('orders/' + idOf).data;
+const claims = () => [...rows.values()].filter(x => x.coll === 'invoices');
+const pay = async o => {
+  const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_' + o.id, order_id: o.razorpayOrderId } } } });
+  const sig = crypto.createHmac('sha256', 'whsec_test').update(raw).digest('hex');
+  const res = await handler({ httpMethod: 'POST', path: '/.netlify/functions/api/api/webhooks/razorpay', headers: { host: 'shop.test', 'x-forwarded-for': '1.2.3.4', 'content-type': 'application/json', 'x-razorpay-signature': sig }, queryStringParameters: {}, body: raw, isBase64Encoded: false }, {});
+  assert.equal(res.statusCode, 200, res.body);
+  return stored(o.id);
+};
+const fy = financialYear(new Date()), no = n => `TH/${fy}/${String(n).padStart(4, '0')}`;
+
+// Orders paid before numbering began (no GST-rate snapshot): the figures already filed must not move.
+const filed = [
+  order('f1', { state: 'Haryana', items: [item(899)], discount: 90, shipping: 59, status: 'sent_to_qikink', paidAt: '2026-10-12T08:00:00.000Z' }),
+  order('f2', { items: [1099, 1199, 1199, 1099, 1099, 999, 999].map(item), discount: 1154, status: 'sent_to_qikink', paidAt: '2026-11-03T08:00:00.000Z' }),
+  order('f3', { state: 'Haryana', items: [item(1799), item(1899, 1)], discount: 555, status: 'sent_to_qikink', paidAt: '2026-11-20T08:00:00.000Z' }),
+];
+assert.deepEqual(filed.map(o => o.amount), [868, 6539, 3143]);
+const gst = o => { const t = invoiceTotals(o, settings); return [t.cgst, t.sgst, t.igst].map(v => Math.round(v * 100) / 100); };
+assert.deepEqual(filed.map(gst), [[0, 0, 41.33], [155.69, 155.69, 0], [0, 0, 149.67]], 'GST as filed');
+assert.match(invoiceHtml(filed[1], settings), /CGST 2\.5% \(included\)<\/td><td>₹155\.69/);
+assert.match(invoiceHtml(filed[0], settings), /IGST 5% \(included\)<\/td><td>₹41\.33/);
+
+// Two orders paid at the same moment get different, consecutive numbers; unpaid ones get none.
+const [oa, ob, oc] = [order('a1', { items: [item(999)] }), order('b1', { state: 'Haryana', items: [item(1299)] }), order('c1', { items: [item(499)] })];
+const [pa, pb] = await Promise.all([pay(oa), pay(ob)]);
+assert.deepEqual([pa.invoiceNo, pb.invoiceNo].sort(), [no(1), no(2)]);
+assert.equal(pa.gstRate, 5, 'rate saved with the payment');
+assert.equal(stored(oc.id).invoiceNo, undefined, 'unpaid: no invoice number');
+// The same order confirmed twice keeps its one number.
+assert.equal((await pay(oa)).invoiceNo, pa.invoiceNo);
+assert.equal(claims().filter(x => x.data.orderId === oa.id).length, 1);
+
+// Another server takes the next number a moment before us: we get the one after.
+trick.steal = 1;
+const pd = await pay(order('d1', { items: [item(799)] }));
+assert.equal(pd.invoiceNo, no(4));
+// A number claimed before, whose save then failed: the retry keeps it.
+const oe = order('e1', { items: [item(699)] });
+rows.set(`invoices/${fy}-0005`, { coll: 'invoices', id: `${fy}-0005`, data: { orderId: oe.id } });
+assert.equal((await pay(oe)).invoiceNo, no(5));
+// The store refuses the claim: the payment still goes through, and the hourly job numbers it.
+trick.failClaims = 1;
+const pf = await pay(order('f9', { items: [item(599)] }));
+assert.ok(pf.paidAt && !pf.invoiceNo, 'paid without a number');
+// Numbering follows the payment date in India: 31 Mar 23:59 IST is last year, 1 Apr 00:01 IST starts at 0001.
+order('g1', { items: [item(999)], status: 'sent_to_qikink', paidAt: '2027-03-31T18:29:00.000Z', gstRate: 5 });
+order('h1', { items: [item(999)], status: 'sent_to_qikink', paidAt: '2027-03-31T18:31:00.000Z', gstRate: 5 });
+const job = await hourly();
+assert.equal(job.invoiced, 3);
+assert.equal(stored(pf.id).invoiceNo, no(6));
+assert.match(stored('ord-g1').invoiceNo, /^TH\/26-27\/\d{4}$/);
+assert.equal(stored('ord-h1').invoiceNo, 'TH/27-28/0001');
+assert.ok(filed.every(o => !stored(o.id).invoiceNo), 'orders from before keep their order code');
+assert.match(invoiceHtml(stored('ord-f1'), settings), /Invoice no\. <b>THTESTF1<\/b>/);
+assert.ok(claims().every(x => x.id.length <= 11) && no(1).length <= 16, 'Rule 46: 16 characters at most');
+
+// Claims survive later saves and a full reload (the loader skips them, so a save can't delete them).
+const before = claims().length;
+log.length = 0;
+S.invalidate();
+await call('POST', '/api/subscribe', { body: { email: 'later@b.co' }, headers: J });
+await call('PUT', '/api/admin/settings', { body: { gstRate: 18 }, headers: A });
+assert.equal(claims().length, before);
+assert.ok(!log.some(l => l.includes('invoices')), 'no delete of claims');
+
+// A numbered invoice keeps the rate it was paid at; customer and admin invoices match.
+const later = (await call('GET', '/api/admin/settings', { headers: A })).json;
+assert.equal(later.gstRate, 18);
+const adminView = (await call('GET', '/api/admin/orders', { headers: A })).json.find(o => o.id === oa.id);
+const customerView = (await call('POST', '/api/track', { body: { number: oa.number, email: oa.customer.email }, headers: J })).json;
+assert.equal(customerView.invoiceNo, pa.invoiceNo);
+const unmask = html => html.replace(/98[0-9•]{8}/g, 'PHONE');
+const adminHtml = invoiceHtml({ ...adminView, placed: adminView.createdAt }, later);
+assert.equal(unmask(invoiceHtml(customerView, later)), unmask(adminHtml), 'same invoice for both (phone masked for the customer)');
+assert.match(adminHtml, /CGST 2\.5%/); assert.match(adminHtml, /GSTIN: <b>24ABCDE1234F1Z5/);
+assert.match(adminHtml, new RegExp(`Invoice no\\. <b>${pa.invoiceNo}</b><br>Order no\\. <b>THTESTA1`));
+assert.deepEqual(invoiceCsv(adminView, later), [pa.invoiceNo, new Date(pa.paidAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }), 5, 951.43, 23.79, 23.79, 0]);
+assert.deepEqual(invoiceCsv(stored(oc.id), later), ['', '', '', '', '', '', ''], 'unpaid: blank tax columns');
 
 assert.ok((await S.listFiles()).has(name));
 mock.close();
