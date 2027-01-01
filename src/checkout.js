@@ -1,16 +1,20 @@
 import { $, $$, esc, cssUrl, api, loadSite, money, bindSettings, getCart, setCart, mountChrome, track, offerText, getCode, setCode, deliveryWindow, lookupPin } from './shop.js';
 import { token, session, signedIn, accountApi } from './auth.js';
+import { STATES, normState } from '../server/states.js';
 
 const site = await loadSite();
 mountChrome();
 bindSettings(site.settings);
 const bySlug = Object.fromEntries(site.products.map(p => [p.slug, p]));
 const form = $('.co-form');
+form.state.insertAdjacentHTML('beforeend', STATES.map(s => `<option>${esc(s)}</option>`).join(''));
+// State is a list: saved addresses, restored carts and PIN lookups may spell it differently ("GJ", "Gujrat").
+const fill = (k, v) => { form[k].value = k === 'state' ? normState(v) : v; };
 const msg = (t, err) => { const m = $('.co-msg'); m.textContent = t; m.classList.toggle('err', !!err); };
 
 // Remember the address on this device only.
 const ADDR = 'thryftly_addr';
-try { const a = JSON.parse(localStorage.getItem(ADDR)) || {}; for (const [k, v] of Object.entries(a)) if (form[k]) form[k].value = v; } catch { /* ignore */ }
+try { const a = JSON.parse(localStorage.getItem(ADDR)) || {}; for (const [k, v] of Object.entries(a)) if (form[k]) fill(k, v); } catch { /* ignore */ }
 if (!form.email.value && session()?.email) form.email.value = session().email;
 
 // From the "you left something behind" email: put that cart and its details back.
@@ -19,13 +23,13 @@ if (restore) {
   try {
     const r = await api('/api/cart/restore?k=' + encodeURIComponent(restore));
     setCart(r.items);
-    for (const [k, v] of Object.entries(r.customer || {})) if (form[k] && v) form[k].value = v;
+    for (const [k, v] of Object.entries(r.customer || {})) if (form[k] && v) fill(k, v);
     if (r.code) form.code.value = r.code;
   } catch { /* expired link: show whatever cart this device has */ }
   history.replaceState(null, '', location.pathname);
 }
 // Signed in with no saved details on this device: fill from their last order.
-if (signedIn() && !form.address1.value) accountApi('').then(a => { for (const [k, v] of Object.entries(a.address || {})) if (form[k] && !form[k].value) form[k].value = v; }).catch(() => {});
+if (signedIn() && !form.address1.value) accountApi('').then(a => { for (const [k, v] of Object.entries(a.address || {})) if (form[k] && !form[k].value) fill(k, v); }).catch(() => {});
 
 // PIN code → city and state (only fills what's empty, or what it filled itself), plus the delivery estimate.
 const eta = deliveryWindow();
@@ -35,7 +39,7 @@ async function onPin() {
   if (!/^[1-9]\d{5}$/.test(pin)) { note.textContent = eta ? `ESTIMATED DELIVERY: ${eta}` : ''; return; }
   const r = await lookupPin(pin);
   if (pin !== form.zip.value.trim()) return; // typed on meanwhile
-  if (r.found) for (const k of ['city', 'state']) if (!form[k].value || form[k].value === auto[k]) form[k].value = auto[k] = r[k];
+  if (r.found) for (const k of ['city', 'state']) if (!form[k].value || form[k].value === auto[k]) { fill(k, r[k]); auto[k] = form[k].value; }
   note.textContent = r.invalid ? `${pin} DOESN'T LOOK LIKE A REAL PIN CODE.` : `${r.found ? `DELIVERING TO ${r.city.toUpperCase()}` : 'ESTIMATED DELIVERY'}${eta ? `: ${eta}` : ''}`;
   note.classList.toggle('err', !!r.invalid);
 }
