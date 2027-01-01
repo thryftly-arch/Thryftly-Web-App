@@ -33,6 +33,8 @@ What a customer gets, besides browsing, cart and checkout:
 
 **Invoice numbers.** Every order paid from now on gets its own GST invoice number, `TH/26-27/0001`, `TH/26-27/0002`… in the order payments arrive. Numbering restarts at 0001 on 1 April (India time). The order code (`thm…`) stays the same everywhere else: Razorpay, Qikink, tracking and emails. Orders paid before this change keep their order code as their invoice number, so invoices already filed don't change. Each invoice keeps the GST rate in force on the day it was paid. If the number can't be given at payment time (the database is briefly down), the payment still goes through and the hourly job adds the number. Admin → Orders → Export CSV has the invoice number, date, taxable value, CGST, SGST and IGST for your monthly returns. The checkout asks for the state from a list, so the invoice can always tell CGST + SGST from IGST.
 
+**One confirmation per order.** Razorpay's webhook and the shopper's browser both confirm a payment, and on Netlify they can reach two servers at the same moment. Before confirming, a server claims the order: a row in the store that can be inserted only once. Only the server holding it takes the stock, numbers the invoice, sends the order to Qikink and emails the customer. The other one stands back: the browser is told the order is confirmed, and the webhook gets a "try later", so Razorpay sends it again. If the claim's server stops midway, the next confirmation after 5 minutes takes over. If the order had already reached Qikink by then, it isn't sent twice.
+
 ## Before going live
 
 - [ ] Admin → Site content: currency `INR` / `₹`, shipping fee, delivery days, exchange window, contact details (email, WhatsApp, address), invoice details.

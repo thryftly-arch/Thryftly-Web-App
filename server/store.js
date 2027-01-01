@@ -169,7 +169,7 @@ const current = () => {
 // maxAge > 0 skips the check if the last one is that recent.
 let fullAt = 0, newest = '';
 // Read one at a time / when importing. invoices must stay out of db: push() deletes any loaded row db lacks.
-const SKIP = '&coll=not.in.(wishlists,customers,invoices)&not.and=(coll.eq.doc,id.eq.importedImages)';
+const SKIP = '&coll=not.in.(wishlists,customers,invoices,paying)&not.and=(coll.eq.doc,id.eq.importedImages)';
 async function rowsWhere(filter) {
   const rows = [];
   for (let off = 0; ; off += 1000) {
@@ -290,6 +290,17 @@ export async function claimRow(coll, id, data) {
     if (/^Supabase 409\b/.test(e.message)) return false; // primary key (coll, id) already there
     throw e;
   }
+}
+// Compare-and-swap on one row: replace its data only if data.at is still expect. True if it was replaced.
+// For taking over a claim whose holder stopped (two servers trying it at once: only one wins).
+export async function replaceRow(coll, id, expect, data) {
+  if (!remote) {
+    const t = db[coll] || {};
+    if (t[id]?.at !== expect) return false;
+    t[id] = data; writeFile(); return true;
+  }
+  const res = await sb(`/rest/v1/thryftly?coll=eq.${coll}&id=eq.${encodeURIComponent(id)}&data->>at=eq.${encodeURIComponent(expect)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' }, body: JSON.stringify({ data, updated_at: new Date().toISOString() }) });
+  return (await res.json()).length === 1;
 }
 // Rows of one outside-db collection whose id starts with idPrefix and whose data matches eq (string values).
 export async function listRows(coll, { idPrefix = '', eq = {} } = {}) {

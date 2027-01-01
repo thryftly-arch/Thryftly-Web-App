@@ -12,6 +12,7 @@ const matches = (r, q) => {
   for (const [k, v] of q) {
     if (k === 'coll' && v.startsWith('eq.') && r.coll !== v.slice(3)) return false;
     if (k === 'coll' && v.startsWith('not.in.(') && v.slice(8, -1).split(',').includes(r.coll)) return false;
+    if (k === 'id' && v.startsWith('eq.') && r.id !== v.slice(3)) return false;
     if (k === 'id' && v.startsWith('like.') && !r.id.startsWith(v.slice(5).replace(/\*$/, ''))) return false;
     if (k.startsWith('data->>') && v.startsWith('eq.') && String(r.data?.[k.slice(7)]) !== v.slice(3)) return false;
   }
@@ -44,7 +45,7 @@ const mock = http.createServer((req, res) => {
     if (u.pathname === '/rest/v1/thryftly') {
       if (req.method === 'GET') {
         const all = [...rows.values()].filter(r => matches(r, u.searchParams)).sort((a, b) => (a.coll + a.id).localeCompare(b.coll + b.id));
-        const off = +u.searchParams.get('offset'), lim = +u.searchParams.get('limit');
+        const off = +u.searchParams.get('offset') || 0, lim = +u.searchParams.get('limit') || Infinity;
         return send(200, all.slice(off, off + lim).map(({ coll, id, data }) => ({ coll, id, data })));
       }
       if (req.method === 'POST') {
@@ -56,6 +57,12 @@ const mock = http.createServer((req, res) => {
         }
         for (const r of list) rows.set(r.coll + '/' + r.id, r);
         return send(201);
+      }
+      if (req.method === 'PATCH') { // update the rows the filters match, return them
+        const hit = [...rows.values()].filter(r => matches(r, u.searchParams));
+        const patch = JSON.parse(body);
+        hit.forEach(r => Object.assign(r, patch));
+        return send(200, hit);
       }
       if (req.method === 'DELETE') {
         log.push('DELETE ' + u.searchParams.get('coll'));
@@ -74,7 +81,7 @@ await new Promise(r => mock.listen(0, r));
 
 Object.assign(process.env, {
   SUPABASE_URL: `http://127.0.0.1:${mock.address().port}`, SUPABASE_SECRET_KEY: 'sb_secret_test',
-  LAMBDA_TASK_ROOT: '/var/task', RAZORPAY_WEBHOOK_SECRET: 'whsec_test', ADMIN_PASSWORD: 'pw-for-check', SESSION_SECRET: 'x'.repeat(64),
+  LAMBDA_TASK_ROOT: '/var/task', RAZORPAY_WEBHOOK_SECRET: 'whsec_test', RAZORPAY_KEY_SECRET: 'rzp_secret_test', ADMIN_PASSWORD: 'pw-for-check', SESSION_SECRET: 'x'.repeat(64),
   QIKINK_CLIENT_ID: '', RAZORPAY_KEY_ID: '', WOO_CONSUMER_KEY: 'ck_test', WOO_CONSUMER_SECRET: 'cs_test',
   WC_URL: `http://127.0.0.1:${mock.address().port}`, WC_KEY: 'wc_k', WC_SECRET: 'wc_s',
 });
@@ -183,12 +190,12 @@ const order = (key, { items, discount = 0, shipping = 0, state = 'Gujarat', ...r
   return o;
 };
 const stored = idOf => rows.get('orders/' + idOf).data;
-const claims = () => [...rows.values()].filter(x => x.coll === 'invoices');
-const pay = async o => {
+const claims = () => [...rows.values()].filter(x => x.coll === 'invoices' || x.coll === 'paying');
+const pay = async (o, want = 200) => {
   const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_' + o.id, order_id: o.razorpayOrderId } } } });
   const sig = crypto.createHmac('sha256', 'whsec_test').update(raw).digest('hex');
   const res = await handler({ httpMethod: 'POST', path: '/.netlify/functions/api/api/webhooks/razorpay', headers: { host: 'shop.test', 'x-forwarded-for': '1.2.3.4', 'content-type': 'application/json', 'x-razorpay-signature': sig }, queryStringParameters: {}, body: raw, isBase64Encoded: false }, {});
-  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.statusCode, want, res.body);
   return stored(o.id);
 };
 const fy = financialYear(new Date()), no = n => `TH/${fy}/${String(n).padStart(4, '0')}`;
@@ -237,7 +244,33 @@ assert.match(stored('ord-g1').invoiceNo, /^TH\/26-27\/\d{4}$/);
 assert.equal(stored('ord-h1').invoiceNo, 'TH/27-28/0001');
 assert.ok(filed.every(o => !stored(o.id).invoiceNo), 'orders from before keep their order code');
 assert.match(invoiceHtml(stored('ord-f1'), settings), /Invoice no\. <b>THTESTF1<\/b>/);
-assert.ok(claims().every(x => x.id.length <= 11) && no(1).length <= 16, 'Rule 46: 16 characters at most');
+assert.ok(claims().filter(x => x.coll === 'invoices').every(x => x.id.length <= 11) && no(1).length <= 16, 'Rule 46: 16 characters at most');
+
+// The same order confirmed on two servers at once: only the one holding the payment claim goes on.
+const race = order('r1', { items: [item(899)] });
+rows.set('paying/' + race.id, { coll: 'paying', id: race.id, data: { at: new Date().toISOString(), number: race.number } });
+let raced = await pay(race, 409); // webhook: not 2xx, so Razorpay sends it again later
+assert.equal(raced.status, 'created', 'the other server does the work');
+assert.ok(!raced.invoiceNo && !raced.paidAt);
+r = await call('POST', '/api/checkout/verify', { body: { orderId: race.id, razorpay_order_id: race.razorpayOrderId, razorpay_payment_id: 'pay_x', razorpay_signature: 'x' }, headers: J });
+assert.equal(r.status, 400, 'bad signature still refused');
+// The browser's confirmation meanwhile: the payment is genuine, so the shopper sees it confirmed.
+const signed = crypto.createHmac('sha256', 'rzp_secret_test').update(`${race.razorpayOrderId}|pay_x`).digest('hex');
+r = await call('POST', '/api/checkout/verify', { body: { orderId: race.id, razorpay_order_id: race.razorpayOrderId, razorpay_payment_id: 'pay_x', razorpay_signature: signed }, headers: J });
+assert.deepEqual([r.status, r.json.status], [200, 'paid']);
+assert.equal(stored(race.id).status, 'created', 'and still left to the other server');
+// The other server stopped midway (claim 10 minutes old, order unpaid): the retry takes over, once.
+rows.get('paying/' + race.id).data.at = new Date(Date.now() - 10 * 60e3).toISOString();
+raced = await pay(race);
+assert.ok(raced.paidAt && raced.invoiceNo, 'taken over and confirmed');
+assert.equal((await pay(race)).paidAt, raced.paidAt, 'a later retry changes nothing');
+// It had already sent the order to Qikink before stopping: the one taking over doesn't send it again.
+const sent = order('s1', { items: [item(899)] });
+rows.set('paying/' + sent.id, { coll: 'paying', id: sent.id, data: { at: new Date(Date.now() - 10 * 60e3).toISOString(), number: sent.number, qikink: { order_id: 'QK123' } } });
+const took = await pay(sent);
+assert.equal(took.status, 'sent_to_qikink'); assert.equal(took.qikink.order_id, 'QK123');
+// An ordinary payment leaves its claim behind, so a late duplicate from another server stops there.
+assert.ok(rows.has('paying/' + oa.id));
 
 // Claims survive later saves and a full reload (the loader skips them, so a save can't delete them).
 const before = claims().length;
@@ -246,7 +279,7 @@ S.invalidate();
 await call('POST', '/api/subscribe', { body: { email: 'later@b.co' }, headers: J });
 await call('PUT', '/api/admin/settings', { body: { gstRate: 18 }, headers: A });
 assert.equal(claims().length, before);
-assert.ok(!log.some(l => l.includes('invoices')), 'no delete of claims');
+assert.ok(!log.some(l => /invoices|paying/.test(l)), 'no delete of claims');
 
 // A numbered invoice keeps the rate it was paid at; customer and admin invoices match.
 const later = (await call('GET', '/api/admin/settings', { headers: A })).json;

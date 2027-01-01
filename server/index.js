@@ -159,7 +159,8 @@ app.post('/api/webhooks/razorpay', express.raw({ type: '*/*', limit: '1mb' }), w
   const pay = evt.payload?.payment?.entity;
   if (pay && ['payment.captured', 'order.paid'].includes(evt.event)) {
     const order = db.orders.find(o => o.razorpayOrderId === pay.order_id);
-    if (order) await markPaid(order, pay.id);
+    // Busy: another server is confirming it. Not 2xx, so Razorpay sends it again later.
+    if (order && (await markPaid(order, pay.id)) === 'busy') return fail(res, 409, 'being confirmed elsewhere; retry later');
   }
   res.json({ ok: true });
 }));
@@ -547,13 +548,18 @@ app.post('/api/checkout/verify', rateLimit({ windowMs: 15 * 60e3, limit: 60 }), 
   const order = db.orders.find(o => o.id === orderId && o.razorpayOrderId === razorpay_order_id);
   if (!order) return fail(res, 404, 'Order not found');
   if (!I.razorpayVerifyPayment(razorpay_order_id, razorpay_payment_id, razorpay_signature)) return fail(res, 400, 'Payment could not be verified');
-  await markPaid(order, razorpay_payment_id);
+  // Busy: the webhook is confirming it on another server at this moment; the payment itself is verified.
+  if ((await markPaid(order, razorpay_payment_id)) === 'busy') return res.json({ number: order.number, status: 'paid' });
   res.json({ number: order.number, status: order.status });
 }));
 
 // Idempotent: the browser callback and the webhook may both arrive.
 async function markPaid(order, paymentId) {
   if (order.status !== 'created') return;
+  // Another server may be confirming this same order right now (the webhook and the browser callback
+  // can land on two Netlify instances at once). Only the one holding the claim carries on.
+  const claim = await claimPayment(order);
+  if (!claim) return 'busy';
   order.status = 'paid'; order.paymentId = paymentId; order.paidAt = new Date().toISOString();
   for (const l of order.items) {
     const s = db.products.find(p => p.id === l.productId)?.sizes.find(s => s.label === l.size && (s.color || '') === (l.color || ''));
@@ -566,7 +572,8 @@ async function markPaid(order, paymentId) {
   order.gstRate = +db.settings.gstRate || 0;
   save();
   await numberInvoice(order);
-  await fulfill(order);
+  if (claim.qikink) { order.qikink = claim.qikink; order.status = 'sent_to_qikink'; } // sent before the holder stopped
+  else await fulfill(order, claim);
   order.mailed = { ...order.mailed, confirmed: true };
   await Promise.all([mailOrder(order.customer.email, M.orderConfirmed, order), mailOrder(M.ownerEmail(), M.newOrderAlert, order)]);
   save();
@@ -605,7 +612,19 @@ async function numberInvoice(order) {
   try { order.invoiceNo = await claimInvoiceNo(order); save(); return true; } catch (e) { console.error('invoice number for', order.number, e.message); return false; }
 }
 
-async function fulfill(order) {
+// One row per order (coll "paying", id = order id), inserted only once, so one server confirms it.
+// A claim older than PAY_STALE whose order still isn't paid was left by a server that stopped midway
+// (a function runs 26 s at most): the next confirmation takes it over, atomically.
+const PAY_STALE = 5 * 60e3;
+async function claimPayment(order) {
+  const mine = { at: new Date().toISOString(), number: order.number };
+  if (await S.claimRow('paying', order.id, mine)) return mine;
+  const held = await S.getRow('paying', order.id);
+  if (!held || Date.now() - Date.parse(held.at) < PAY_STALE) return null;
+  return (await S.replaceRow('paying', order.id, held.at, { ...mine, ...(held.qikink && { qikink: held.qikink }) })) ? { ...mine, ...(held.qikink && { qikink: held.qikink }) } : null;
+}
+
+async function fulfill(order, claim) {
   if (!['paid', 'fulfillment_failed'].includes(order.status)) return;
   if (!I.qikinkConfigured()) { order.fulfillmentError = 'Qikink not configured'; order.status = 'fulfillment_failed'; return save(); }
   const missing = order.items.filter(i => !i.sku);
@@ -613,6 +632,8 @@ async function fulfill(order) {
   try {
     order.qikink = await I.qikinkCreateOrder(order);
     order.status = 'sent_to_qikink'; delete order.fulfillmentError;
+    // Noted on the claim too: if this server stops before saving, whoever takes over won't send it again.
+    if (claim) await S.putRow('paying', order.id, { ...claim, qikink: order.qikink }).catch(e => console.error('payment claim', e.message));
   } catch (e) {
     order.status = 'fulfillment_failed'; order.fulfillmentError = e.message;
   }
